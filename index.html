@@ -1,0 +1,147 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Crypto Terminal</title>
+<style>
+@import url(https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&display=swap);
+*{box-sizing:border-box;margin:0}body{background:#000;color:#ddd;font:12px 'IBM Plex Mono',monospace;height:100vh;display:grid;gap:1px;grid:"h h h" 34px "m c b" minmax(0,2fr) "m p b" minmax(0,1.3fr) "m w w" minmax(0,.8fr)/250px minmax(0,1fr) 250px;background:#333}
+header,section{background:#000;overflow:auto;min-height:0}header{grid-area:h;display:flex;gap:16px;align-items:center;padding:0 10px;color:#ffa028;white-space:nowrap}
+h2{font-size:12px;background:#ffa028;color:#000;padding:2px 6px;position:sticky;top:0}button,input{font:inherit;background:#111;color:#ffa028;border:1px solid #553;padding:2px 8px;cursor:pointer}button.on{background:#ffa028;color:#000}
+table{width:100%;border-collapse:collapse}td,th{padding:2px 6px;text-align:right;white-space:nowrap}td:first-child,th:first-child{text-align:left}th{color:#888;font-weight:400}tr[data-s]{cursor:pointer}tr[data-s]:hover{background:#1c1c1c}
+.u{color:#20d67b}.d{color:#ff4d5e}.pane{display:flex;flex-direction:column;overflow:hidden}canvas{flex:1;width:100%;min-height:0;touch-action:none}
+.book td{position:relative}.bar{height:14px;display:flex;background:#ff4d5e}.bar i{background:#20d67b}
+@media(max-width:900px){body{display:block;height:auto}section{height:360px;margin-bottom:1px}}
+body{grid:"h h h" 34px "m c b" minmax(0,1fr)/220px minmax(0,1fr) 220px}
+body[data-tab=chart] [style$="area:w"],body[data-tab=chart] [style$="area:p"],body[data-tab=heat] [style$="area:c"],body[data-tab=heat] [style$="area:w"],body[data-tab=whales] section:not([style$="area:w"]){display:none}
+body[data-tab=heat] section[style$="area:p"]{grid-area:c!important}body[data-tab=whales] section[style$="area:w"]{grid-area:2/1/3/4!important}#wd,#trk{padding:4px}
+@media(max-width:900px){body{display:block}section{height:75vh}}
+</style>
+<header><span id=nav><button data-t=chart class=on>Chart</button><button data-t=heat>Heatmap</button><button data-t=whales>Whales</button></span><b id=sym></b><span id=info></span><span id=ivs></span><span id=status>Connecting…</span></header>
+<section style=grid-area:m><h2>MEXC perpetuals</h2><button id=g class=on>Gainers</button><button id=l>Losers</button> <input id=find placeholder=Search size=9><table id=mk></table></section>
+<section class=pane style=grid-area:c><h2>Chart (UTC) <button id=wl>Whale liquidity</button> drag price axis to scale, double-click resets</h2><canvas id=ch></canvas></section>
+<section class=pane style=grid-area:p><h2>Order book heatmap (wheel: time, Shift+wheel: price, drag: move, double-click: reset) Noise filter <input id=flt type=range min=0 max=60 value=3></h2><canvas id=hm></canvas></section>
+<section style=grid-area:b><h2>Buyers vs sellers (5 min)</h2><div class=bar><i id=bs></i></div><div id=bst></div><h2>Order book</h2><table class=book id=ob></table><h2>Trades</h2><table id=tp></table></section>
+<section style=grid-area:w><h2>Whale trade monitor (Hyperliquid)</h2><input id=wq placeholder='Coin (BTC) or wallet 0x…' size=46> <span id=ws></span><div id=trk></div><div id=wd></div><table id=wh></table></section>
+<script>
+const $=id=>document.getElementById(id),G='#20d67b',R='#ff4d5e';
+let sym='BTC_USDT',iv='Min1',K=[],D=[],H=[],book,all=[],es,size=1,up=true,n=120,off=0,shown=0,gen=0;
+const f=x=>+x.toPrecision(6),money=x=>(x<0?'-':'')+'$'+(Math.abs(x)>=1e9?(Math.abs(x)/1e9).toFixed(2)+'B':Math.abs(x)>=1e6?(Math.abs(x)/1e6).toFixed(2)+'M':(Math.abs(x)/1e3).toFixed(1)+'K');
+let dirty=true,DM=[],hc=null,hw=0,half=0;
+async function load(){
+  const g=++gen;yz=1;yo=0;ho=hp=0;es&&es.close();K=[];D=[];H=[];DM=[];book=null;off=0;half=0;dirty=true;$('sym').textContent=sym.replace('_','/')+' PERP';$('ob').innerHTML=$('tp').innerHTML='';
+  try{const[k,hs]=await Promise.all([`/api/kline?s=${sym}&i=${iv}`,`/api/history?s=${sym}`].map(u=>fetch(u).then(r=>r.json())));if(g!==gen)return;K=k.time.map((t,i)=>({t,o:+k.open[i],h:+k.high[i],l:+k.low[i],c:+k.close[i],v:+k.vol[i]}));H=hs.heat;KP=iv==='Min1'?K.slice(-70):[];if(iv!=='Min1')fetch(`/api/kline?s=${sym}&i=Min1`).then(r=>r.json()).then(k=>{if(g===gen){KP=k.time.slice(-70).map((t,i,a)=>({t,c:+k.close[k.time.length-a.length+i]}));heat()}});DM=hs.delta}catch{$('status').textContent='History failed. Pick the coin again.';return}
+  es=new EventSource(`/api/stream?s=${sym}&i=${iv}`);es.onerror=()=>$('status').textContent='Reconnecting…';
+  const on=(n,fn)=>es.addEventListener(n,e=>{fn(JSON.parse(e.data));dirty=true;$('status').textContent='● Live'});
+  on('kline',d=>{if(d.interval!==iv)return;const c={t:d.t,o:+d.o,h:+d.h,l:+d.l,c:+d.c,v:+d.q},z=K.at(-1);if(z&&z.t===c.t)K[K.length-1]=c;else if(!z||c.t>z.t)K.push(c)});
+  on('heat',c=>{H.push(c);if(H.length>900)H.shift();heat()});
+  on('deal',a=>{const m=Math.floor(Date.now()/6e4)*6e4;let z=DM.at(-1);if(!z||z.t<m)DM.push(z={t:m,v:{}});
+    for(const d of a){const x={p:+d.p,q:d.v*size,b:d.T===1,t:Date.now()};D.push(x);const v=z.v[x.p.toPrecision(4)]||(z.v[x.p.toPrecision(4)]=[0,0]);v[x.b?0:1]+=+d.v;const k=K.at(-1);if(k){k.c=x.p;k.h=Math.max(k.h,x.p);k.l=Math.min(k.l,x.p)}}
+    D=D.filter(d=>Date.now()-d.t<3e5)});
+  on('depth',d=>book=d);heat();
+}
+function panels(){
+  if(!book)return;const m=Math.max(...book.asks.concat(book.bids).map(x=>x[1]));
+  const row=(c,col)=>x=>`<tr class=${c}><td style="background:linear-gradient(90deg,${col}33 ${100*x[1]/m}%,transparent 0)">${f(x[0])}<td>${money(x[0]*x[1]*size)}`;
+  $('ob').innerHTML=book.asks.slice().reverse().map(row('d',R)).join('')+book.bids.map(row('u',G)).join('');
+  $('tp').innerHTML=D.slice(-20).reverse().map(d=>`<tr class=${d.b?'u':'d'}><td>${f(d.p)}<td>${money(d.p*d.q)}`).join('');
+  let b=0,s=0;D.forEach(d=>d.b?b+=d.p*d.q:s+=d.p*d.q);const p=100*b/(b+s||1);$('bs').style.width=p+'%';$('bst').textContent=`Buy ${money(b)} (${p.toFixed(0)}%) / Sell ${money(s)}`}
+function fit(c){const r=devicePixelRatio,w=c.clientWidth,h=c.clientHeight;if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}const x=c.getContext('2d');x.setTransform(r,0,0,r,0,0);x.clearRect(0,0,w,h);x.font="11px 'IBM Plex Mono'";return[x,w,h]}
+const STOP=[[3,12,24],[8,62,110],[30,140,205],[200,240,255],[255,224,0],[255,120,0]];
+const LUT=Array.from({length:256},(_,i)=>{const t=i/255*5,a=Math.min(4,t|0),k=t-a;return STOP[a].map((v,j)=>v+(STOP[a+1][j]-v)*k)});
+let KP=[],hn=600,hz=1,ho=0,hp=0;
+function heat(){
+  const cv=$('hm');if(!cv.clientWidth)return;const[x,w,h]=fit(cv);if(!H.length){x.fillStyle='#888';x.fillText('Recording the order book…',10,20);return}
+  const end=H.at(-1).t-Math.round(ho)*4000,V=[];let hi=0,ki=0,used;
+  for(let i=0;i<hn;i++){const t=end-(hn-1-i)*4000;while(hi<H.length&&H[hi].t<=t+2000)hi++;while(ki<KP.length&&KP[ki].t*1000<=t)ki++;
+    const c=H[hi-1];if(c&&t-c.t<3e4){V.push(c===used?{...c,t,B:0,S:0}:{...c,t});used=c}else V.push({t,p:KP[ki-1]?.c,a:[],b:[],B:0,S:0})}
+  const last=H[Math.max(0,hi-1)],mid=(last.a[0][0]+last.b[0][0])/2;
+  const gaps=last.a.slice(1,30).map((a,i)=>a[0]-last.a[i][0]).filter(g=>g>0),step=gaps.length?Math.min(...gaps):mid*5e-5;
+  if(!half||Math.abs(mid-hw)>half*.6){hw=mid;half=step*45}
+  const hh=half*hz,top=hw+hp+hh,N=Math.max(10,Math.min(600,Math.round(2*hh/step))),img=new ImageData(hn,N),y=p=>(top-p)/(2*hh);
+  const qs=last.a.concat(last.b).map(a=>a[1]).sort((a,b)=>a-b),cap=qs[qs.length*.95|0]||1,min=$('flt').value/100;
+  V.forEach((s,i)=>{const X=i;for(const side of[s.a,s.b])for(const[p,q]of side){const r=y(p)*N|0,t=Math.min(1,q/cap);if(r<0||r>=N||t<min)continue;const c=LUT[t*255|0];img.data.set([c[0],c[1],c[2],255],(r*hn+X)*4)}});
+  hc=hc||document.createElement('canvas');hc.width=hn;hc.height=N;hc.getContext('2d').putImageData(img,0,0);
+  const pw=w-70,col=pw/hn;x.imageSmoothingEnabled=false;x.drawImage(hc,0,0,pw,h-16);
+  const big=Math.max(...V.map(s=>s.B+s.S))||1,skip=Math.max(1,Math.round(9/col));
+  V.forEach((s,i)=>{const X=(i+.5)*col;if(i%(skip*8)===0){x.fillStyle='#888';x.fillText(new Date(s.t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),X,h-4)}
+    const v=s.B+s.S;if(!v||i%skip)return;const Y=y(s.p)*(h-16),r=2+11*Math.sqrt(v/big),a=-Math.PI/2+2*Math.PI*s.B/v;
+    for(const[from,to,c]of[[-Math.PI/2,a,G],[a,1.5*Math.PI,R]]){x.fillStyle=c;x.beginPath();x.moveTo(X,Y);x.arc(X,Y,r,from,to);x.fill()}});
+  x.strokeStyle='#fff';x.lineWidth=1.5;x.beginPath();let pen=false;V.forEach((s,i)=>{if(!s.p){pen=false;return}const X=(i+.5)*col,Y=y(s.p)*(h-16);pen?x.lineTo(X,Y):x.moveTo(X,Y);pen=true});x.stroke();x.lineWidth=1;
+  x.fillStyle='#aaa';for(let i=1;i<10;i++)x.fillText(f(top-2*hh*i/10),pw+4,(h-16)*i/10+4);
+}
+const SES=[['Asia',0],['London',8],['New York',13]];
+const sesStart=t=>{const d=Math.floor(t/86400)*86400,hr=(t-d)/3600;return d+SES.findLast(s=>hr>=s[1])[1]*3600};
+let mx=null,my,yz=1,yo=0,wlOn=false,rows=[];
+function draw(){
+  requestAnimationFrame(draw);if(!dirty||!K.length)return;dirty=false;
+  const[x,w,h]=fit($('ch'));const end=K.length-Math.round(off),first=Math.max(0,end-n),V=K.slice(first,end);if(!V.length)return;
+  const h0=Math.max(...V.map(k=>k.h)),l0=Math.min(...V.map(k=>k.l)),r=(h0-l0||h0*.001)*yz,hi=(h0+l0)/2+yo+r/2,lo=hi-r,Y=p=>14+(hi-p)/r*(h-54);
+  const pw=w-70,cw=pw*.76/n,N=60,bh=(h-54)/N,bin=p=>Math.floor((p-lo)/r*N),clip=p=>Math.max(0,Math.min(N-1,bin(p))),by=j=>h-40-(j+1)*bh;
+  x.fillStyle='#777';x.strokeStyle='#151515';for(let i=0;i<=6;i++){const p=lo+r*i/6;x.beginPath();x.moveTo(0,Y(p));x.lineTo(pw,Y(p));x.stroke();x.fillText(f(p),pw+4,Y(p)+4)}
+  const glow=(X,y,wd,c)=>{x.fillStyle=c;x.globalAlpha=.18;x.fillRect(X-3,y-2,wd+6,bh+3);x.globalAlpha=.75;x.fillRect(X,y,wd,bh-1);x.globalAlpha=1};
+  const level=(p,c,t,X)=>{x.strokeStyle=x.fillStyle=c;x.setLineDash(t==='POC'?[]:[4,4]);x.beginPath();x.moveTo(X,Y(p));x.lineTo(pw,Y(p));x.stroke();x.setLineDash([]);x.fillText(t+' '+f(p),X+2,Y(p)-3)};
+  if(!/Hour4|Day1/.test(iv)){
+    const starts=[...new Set(V.map(k=>sesStart(k.t)))].slice(-3);
+    starts.forEach(st=>{const i=V.findIndex(k=>sesStart(k.t)===st),X=i*cw,sets=Array.from({length:N},()=>new Set());
+      K.filter(k=>sesStart(k.t)===st).forEach(k=>{for(let j=clip(k.l);j<=clip(k.h);j++)if(k.h>=lo&&k.l<=hi)sets[j].add(k.t/1800|0)});
+      const m=Math.max(...sets.map(s=>s.size))||1;sets.forEach((s,j)=>s.size&&glow(X,by(j),s.size/m*pw*.1,`hsl(${280-j/N*230} 90% 60%)`));
+      x.fillStyle='#ffa028';x.fillText(SES.findLast(s=>(st%86400)/3600>=s[1])[0],X+2,h-44)});
+    const st=starts.at(-1),vol=Array(N).fill(0),dl=Array(N).fill(0);
+    K.filter(k=>sesStart(k.t)===st).forEach(k=>{const a=bin(k.l),b=bin(k.h);for(let j=Math.max(0,a);j<=Math.min(N-1,b);j++)vol[j]+=k.v/(b-a+1)});
+    DM.filter(m=>sesStart(m.t/1000)===st).forEach(m=>{for(const[p,[b,s]]of Object.entries(m.v))if(+p>=lo&&+p<=hi)dl[bin(+p)]+=b-s});
+    const max=Math.max(...vol),poc=vol.indexOf(max),tot=vol.reduce((a,b)=>a+b,0);let a=poc,b=poc,sum=max;
+    while(sum<tot*.7&&(a>0||b<N-1)){if((vol[b+1]||0)>=(vol[a-1]||0)&&b<N-1)sum+=vol[++b];else if(a>0)sum+=vol[--a];else sum+=vol[++b]}
+    vol.forEach((v,j)=>v&&glow(pw-v/max*pw*.16,by(j),v/max*pw*.16,j>=a&&j<=b?'#ff2fb3':'#00d9c0'));
+    const dm=Math.max(...dl.map(Math.abs))||1,dx=pw*.8;dl.forEach((v,j)=>v&&glow(v>0?dx:dx-Math.abs(v)/dm*pw*.035,by(j),Math.abs(v)/dm*pw*.035,v>0?'#3b82f6':R));
+    const p=j=>lo+(j+.5)*r/N;level(p(poc),'#ffd23f','POC',0);level(p(b),'#8ecbff','VAH',0);level(p(a),'#8ecbff','VAL',0)}
+  const mv=Math.max(...V.map(k=>k.v))||1;
+  V.forEach((k,i)=>{const X=i*cw+cw/2;x.fillStyle=x.strokeStyle=k.c>=k.o?'#00f5a0':'#ff2e63';x.beginPath();x.moveTo(X,Y(k.h));x.lineTo(X,Y(k.l));x.stroke();x.fillRect(X-cw*.36,Y(Math.max(k.o,k.c)),cw*.72,Math.max(1,Math.abs(Y(k.o)-Y(k.c))));
+    x.globalAlpha=.5;x.fillRect(X-cw*.36,h-16,cw*.72,-k.v/mv*22);x.globalAlpha=1;
+    if(i%Math.ceil(n/6)===0){x.fillStyle='#888';x.fillText(new Date(k.t*1000).toLocaleString([],iv==='Day1'?{month:'short',day:'numeric'}:{hour:'2-digit',minute:'2-digit'}),X,h-4)}});
+  const last=K.at(-1).c,tag=(y,t,c)=>{x.fillStyle=c;x.fillRect(pw,y-8,70,16);x.fillStyle='#000';x.fillText(t,pw+4,y+4)};
+  x.strokeStyle='#ffa028';x.setLineDash([3,3]);x.beginPath();x.moveTo(0,Y(last));x.lineTo(pw,Y(last));x.stroke();x.setLineDash([]);tag(Y(last),f(last),'#ffa028');
+  if(wlOn){const tagl=(p,t,c,X)=>{x.strokeStyle=x.fillStyle=c;x.beginPath();x.moveTo(X,Y(p));x.lineTo(pw,Y(p));x.stroke();x.fillText(t,X+2,Y(p)-2)};
+    const z=H.at(-1);if(z)for(const[side,c,nm]of[[z.a,R,'SELL'],[z.b,G,'BUY']])[...side].sort((a,b)=>b[1]-a[1]).slice(0,4).forEach(([p,q])=>p<hi&&p>lo&&tagl(p,`${nm} wall ${money(p*q*size)}`,c,pw*.55));
+    const L=rows.filter(w=>w.coin===sym.split('_')[0]&&w.liq),txt=w=>`${w.long?'LONG':'SHORT'} liq ${money(w.size)} @ ${f(w.liq)}`;
+    L.filter(w=>w.liq<hi&&w.liq>lo).slice(0,12).forEach(w=>tagl(w.liq,txt(w),'#ffd23f',pw*.3));
+    x.fillStyle='#ffd23f';L.filter(w=>w.liq>=hi).slice(0,3).forEach((w,i)=>x.fillText('▲ '+txt(w),pw*.3,26+i*13));L.filter(w=>w.liq<=lo).slice(0,3).forEach((w,i)=>x.fillText('▼ '+txt(w),pw*.3,h-58-i*13))}
+  if(mx!==null){x.strokeStyle='#666';x.beginPath();x.moveTo(mx,0);x.lineTo(mx,h);x.moveTo(0,my);x.lineTo(pw,my);x.stroke();tag(my,f(hi-(my-14)/(h-54)*r),'#ccc')}
+}
+const c=$('ch');let drag=null;
+const axis=e=>e.offsetX>c.clientWidth-70;
+c.onwheel=e=>{e.preventDefault();const k=e.deltaY>0?1.1:.9;if(axis(e)||e.shiftKey)yz=Math.min(40,Math.max(.1,yz*k));else n=Math.round(Math.min(600,Math.max(30,n*k)));dirty=true};
+c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,off,yz,yo,ax:axis(e),per:null};const v=K.slice(-n);drag.per=(Math.max(...v.map(k=>k.h))-Math.min(...v.map(k=>k.l)))*yz/(c.clientHeight-54)};
+c.onpointerup=()=>drag=null;
+c.onpointermove=e=>{mx=e.offsetX;my=e.offsetY;if(drag){const dy=e.clientY-drag.y;if(drag.ax)yz=Math.min(40,Math.max(.1,drag.yz*Math.exp(dy/150)));else{off=Math.max(0,Math.min(K.length-30,drag.off+(e.clientX-drag.x)/(c.clientWidth*.7/n)));yo=drag.yo+dy*drag.per}}dirty=true};
+c.onpointerleave=()=>{mx=null;dirty=true};c.ondblclick=()=>{yz=1;yo=0;off=0;dirty=true};
+$('wl').onclick=()=>{wlOn=!wlOn;$('wl').className=wlOn?'on':'';dirty=true;whales()};
+const m=$('hm');let hd=null;
+m.onwheel=e=>{e.preventDefault();const k=(e.deltaY||e.deltaX)>0?1.15:.87;if(e.shiftKey||e.offsetX>m.clientWidth-70)hz=Math.min(4,Math.max(.15,hz*k));else hn=Math.round(Math.min(900,Math.max(40,hn*k)));heat()};
+m.onpointerdown=e=>{m.setPointerCapture(e.pointerId);hd={x:e.clientX,y:e.clientY,ho,hp}};m.onpointerup=()=>hd=null;
+m.onpointermove=e=>{if(!hd)return;ho=Math.max(0,Math.min(840,hd.ho+(e.clientX-hd.x)*hn/m.clientWidth));hp=hd.hp+(e.clientY-hd.y)*2*half*hz/m.clientHeight;heat()};
+m.ondblclick=()=>{hz=1;hn=600;ho=hp=0;heat()};$('flt').oninput=heat;
+onresize=()=>{dirty=true;heat()};setInterval(panels,500);
+function list(){const q=$('find').value.toUpperCase();$('mk').innerHTML='<tr><th>Coin<th>Last<th>24h'+all.filter(m=>m.s.includes(q)&&(q||(up?m.c>0:m.c<0))).sort((a,b)=>up?b.c-a.c:a.c-b.c).slice(0,60).map(m=>`<tr data-s=${m.s}><td>${m.s.replace('_USDT','')}<td>${f(m.p)}<td class=${m.c>0?'u':'d'}>${m.c.toFixed(2)}%`).join('')}
+async function markets(){try{all=await(await fetch('/api/markets')).json();const m=all.find(m=>m.s===sym);if(m){size=m.size;$('info').textContent=`24h ${m.c.toFixed(2)}%  Vol ${money(m.v)}  OI ${money(m.oi)}  Funding ${(m.f*100).toFixed(4)}%`}list()}catch{$('status').textContent='MEXC list unavailable, retrying'}}
+const esc=t=>String(t).replace(/[<>&"']/g,''),api=u=>fetch(u).then(r=>{if(!r.ok)throw 0;return r.json()});
+let tracked={};try{tracked=JSON.parse(localStorage.track||'{}')}catch{}
+const keep=()=>{try{localStorage.track=JSON.stringify(tracked)}catch{}$('trk').innerHTML=Object.keys(tracked).map(a=>`<button data-w=${a}>★ ${a.slice(0,8)}</button> `).join('')};
+const side=p=>`<td class=${p.long?'u':'d'}>${p.long?'LONG':'SHORT'} ${p.lev}x<td>${money(p.size)}<td>${f(p.entry)}<td style=color:#ffa028>${p.liq?f(p.liq):'none'}<td class=${p.pnl>0?'u':'d'}>${money(p.pnl)}`;
+const th='<th>Side<th>Size<th>Entry<th>Liquidation<th>PnL';
+async function whales(){const q=$('wq').value.trim();try{
+  const all1=await api('/api/whales');rows=all1.rows;dirty=true;
+  const d=q&&!q.startsWith('0x')?await api('/api/whales?coin='+encodeURIComponent(q)):all1;
+  const lg=d.rows.filter(r=>r.long).reduce((a,r)=>a+r.size,0),p=100*lg/(d.rows.reduce((a,r)=>a+r.size,0)||1);
+  $('ws').textContent=d.rows.length?`Long ${p.toFixed(0)}% / Short ${(100-p).toFixed(0)}% from ${d.scanned} accounts`:'No positions found yet';
+  $('wh').innerHTML='<tr><th>Coin'+th+'<th>Wallet'+d.rows.map(r=>`<tr><td>${esc(r.coin)}${side(r)}<td><button data-w=${esc(r.a)}>${esc(r.a.slice(0,8))}</button>`).join('')}catch{$('ws').textContent='Whale data unavailable, retrying'}}
+async function show(a){$('wd').textContent='Loading wallet…';try{const d=await api('/api/wallet?a='+a);
+  $('wd').innerHTML=`<h2>${a} <button data-x>Close</button> <button data-k=${a}>${tracked[a]?'Stop tracking':'Track whale'}</button></h2><table><tr><th>Open position${th}${d.positions.map(p=>`<tr><td>${esc(p.coin)}${side(p)}`).join('')}</table>
+  <table><tr><th>Open order<th>Side<th>Price<th>Value${d.orders.map(o=>`<tr><td>${esc(o.coin)}<td class=${o.buy?'u':'d'}>${o.buy?'BUY':'SELL'}<td>${f(o.px)}<td>${money(o.usd)}`).join('')}</table>
+  <table><tr><th>Recent trade<th>Action<th>Price<th>Value<th>Closed PnL${d.fills.map(x=>`<tr><td>${new Date(x.t).toLocaleString()} ${esc(x.coin)}<td>${x.liq?'LIQUIDATED ':''}${esc(x.dir)}<td>${f(x.px)}<td>${money(x.usd)}<td>${money(x.pnl)}`).join('')}</table>`}catch{$('wd').textContent='Could not load this wallet. Try again.'}}
+async function watch(){for(const a in tracked)try{const hit=(await api(`/api/wallet?a=${a}&light=1`)).fills.find(x=>x.liq&&x.t>tracked[a]);if(hit){tracked[a]=hit.t;keep();const msg=`Whale ${a.slice(0,8)} liquidated: ${hit.coin} ${money(hit.usd)} at ${f(hit.px)}`;if(window.Notification&&Notification.permission==='granted')new Notification(msg);$('status').textContent=msg;alert(msg)}}catch{}}
+document.addEventListener('click',e=>{const t=e.target.dataset;if(t.w)show(t.w);if('x'in t)$('wd').innerHTML='';if(t.k){if(tracked[t.k])delete tracked[t.k];else{tracked[t.k]=Date.now();window.Notification&&Notification.requestPermission()}keep();show(t.k)}if(t.t){document.body.dataset.tab=t.t;for(const b of $('nav').children)b.className=b===e.target?'on':'';dirty=true;heat()}});
+$('wq').onchange=()=>{const q=$('wq').value.trim();/^0x[0-9a-fA-F]{40}$/.test(q)?show(q):whales()};
+document.body.dataset.tab='chart';keep();setInterval(watch,30000);watch();
+$('mk').onclick=e=>{const r=e.target.closest('[data-s]');if(r){sym=r.dataset.s;markets();load()}};
+for(const[id,v]of[['g',true],['l',false]])$(id).onclick=()=>{up=v;$('g').className=v?'on':'';$('l').className=v?'':'on';list()};
+$('find').oninput=list;
+for(const[v,t]of[['Min1','1m'],['Min5','5m'],['Min15','15m'],['Min60','1H'],['Hour4','4H'],['Day1','1D']]){const b=document.createElement('button');b.textContent=t;b.className=v===iv?'on':'';b.onclick=()=>{iv=v;for(const o of $('ivs').children)o.className=o===b?'on':'';load()};$('ivs').append(b)}
+markets().then(load);whales();setInterval(markets,5000);setInterval(whales,10000);draw();
+</script>
